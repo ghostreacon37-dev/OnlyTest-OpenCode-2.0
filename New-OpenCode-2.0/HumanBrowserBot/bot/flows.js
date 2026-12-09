@@ -14,6 +14,48 @@ const LINK_TARGET = 'tinyurl.com';
 // Safety cap so we never loop forever
 const MAX_CHAIN_DEPTH = 10;
 
+// -----------------------------------------------------------------
+// Puppeteer replacement for Playwright's page.waitForLoadState().
+// A fresh tab obtained from 'targetcreated' may still be mid-navigation,
+// so we race waitForNavigation against a short fixed wait instead of
+// hanging. Never throws.
+// -----------------------------------------------------------------
+async function waitForPageReady(page, timeout = 30000) {
+  try {
+    await Promise.race([
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout }),
+      sleep(4000),
+    ]);
+  } catch (_) {}
+  try {
+    await page.waitForSelector('body', { timeout: 5000 });
+  } catch (_) {}
+}
+
+// -----------------------------------------------------------------
+// Click a link and capture the new tab it opens (if any).
+// Cleans up its 'targetcreated' listener so retries don't leak
+// listeners or steal each other's popups. Resolves null if the click
+// navigated the same tab instead of opening a new one.
+// -----------------------------------------------------------------
+async function clickAndCaptureNewPage(browser, page, handle, debug) {
+  return await Promise.all([
+    new Promise((resolve) => {
+      async function onTarget(target) {
+        clearTimeout(timer);
+        browser.removeListener('targetcreated', onTarget);
+        resolve(await target.page());
+      }
+      const timer = setTimeout(() => {
+        browser.removeListener('targetcreated', onTarget);
+        resolve(null);
+      }, 10000);
+      browser.on('targetcreated', onTarget);
+    }),
+    humanClick(page, handle, { debug }),
+  ]);
+}
+
 async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUrl }) {
   const started = Date.now();
   const cfg = passedCfg || require('../config');
@@ -47,20 +89,11 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
 
         if (linkHandle) {
           console.log('  [STEP 0] Found tinyurl link! Clicking...');
-          const [newPage] = await Promise.all([
-            new Promise((resolve) => {
-              browser.once('targetcreated', async (target) => {
-                const p = await target.page();
-                resolve(p);
-              });
-              setTimeout(() => resolve(null), 10000);
-            }),
-            humanClick(page, linkHandle, { debug: cfg.debug }),
-          ]);
+          const [newPage] = await clickAndCaptureNewPage(browser, page, linkHandle, cfg.debug);
 
           if (newPage) {
             shortenerPage = newPage;
-            await shortenerPage.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+            await waitForPageReady(shortenerPage);
             console.log('  [STEP 0] Link clicked! New tab opened: ' + shortenerPage.url());
             linkFound = true;
           } else {
@@ -125,20 +158,11 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
     } else {
       chainDepth++;
       console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking...');
-      const [nextPage] = await Promise.all([
-        new Promise((resolve) => {
-          browser.once('targetcreated', async (target) => {
-            const p = await target.page();
-            resolve(p);
-          });
-          setTimeout(() => resolve(null), 10000);
-        }),
-        humanClick(page, nextLink, { debug: cfg.debug }),
-      ]);
+      const [nextPage] = await clickAndCaptureNewPage(browser, page, nextLink, cfg.debug);
 
       if (nextPage) {
         page = nextPage;
-        await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+        await waitForPageReady(page);
         console.log('  [CHAIN] New tab opened: ' + page.url());
       } else {
         const href = await nextLink.evaluate((el) => el.href).catch(() => null);
@@ -159,14 +183,14 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
     if (!flowResult.success) {
       console.log('  [CHAIN] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
     }
-    finalUrl = await page.url().catch(() => 'N/A');
+    finalUrl = page.url();
     console.log('  [CHAIN] Flow ended at: ' + finalUrl);
 
     // Brief human-like pause before scanning for the next link
     await humanMicroActions(page, cfg.randMinMax(4000, 9000), { debug: cfg.debug });
   }
 
-  finalUrl = await page.url().catch(() => 'N/A');
+  finalUrl = page.url();
   console.log('  [DONE] Final URL after ' + chainDepth + ' chained flow(s): ' + finalUrl);
   return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl, chainDepth: chainDepth };
 }
