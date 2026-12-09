@@ -1,0 +1,487 @@
+// flows.js - Step orchestration for HumanBrowserBot
+// MODIFIED:
+//  - Step 0: opens the user-provided post URL (x.com or any site) and clicks a tinyurl link
+//  - Chain clicking: scans the resulting page for another tinyurl link and clicks it
+//  - Shortener flow: Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
+//  - The scan -> click -> shortener flow cycle repeats (up to MAX_CHAIN_DEPTH times)
+//    until no more tinyurl links are found on the resulting pages.
+const { humanClick, humanScroll, humanMicroActions, humanHover, humanTextSelection } = require('./humanActions');
+const { sleep, rand } = require('./utils');
+const cfg = require('../config');
+
+// Links we always hunt for and click
+const LINK_TARGET = 'tinyurl.com';
+// Safety cap so we never loop forever
+const MAX_CHAIN_DEPTH = 10;
+
+async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUrl }) {
+  const started = Date.now();
+  const cfg = passedCfg || require('../config');
+
+  // ---------------------------------------------------------------
+  // STEP 0: Open the provided post URL and click the tinyurl link
+  // ---------------------------------------------------------------
+  let shortenerPage = null;
+  try {
+    console.log('  [STEP 0] Opening post: ' + postUrl);
+    await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((err) => {
+      if (cfg.debug) console.log('tab[' + tabIndex + '] post goto failed: ' + (err && err.message));
+    });
+    // X-specific wait, harmless on other sites
+    await page.waitForSelector("article[data-testid='tweet']", { timeout: 15000 }).catch(() => {});
+    await sleep(4000); // let JS finish rendering
+
+    console.log('  [STEP 0] Looking for tinyurl link...');
+    let linkFound = false;
+    for (let attempt = 1; attempt <= 3 && !linkFound; attempt++) {
+      try {
+        // On X the link is inside the tweet; on other sites just search the whole page
+        let linkHandle = null;
+        const tweet = await page.$("article[data-testid='tweet']").catch(() => null);
+        if (tweet) {
+          linkHandle = await findLinkByHrefOrText(tweet, LINK_TARGET);
+        }
+        if (!linkHandle) {
+          linkHandle = await findLinkByHrefOrText(page, LINK_TARGET);
+        }
+
+        if (linkHandle) {
+          console.log('  [STEP 0] Found tinyurl link! Clicking...');
+          const [newPage] = await Promise.all([
+            new Promise((resolve) => {
+              browser.once('targetcreated', async (target) => {
+                const p = await target.page();
+                resolve(p);
+              });
+              setTimeout(() => resolve(null), 10000);
+            }),
+            humanClick(page, linkHandle, { debug: cfg.debug }),
+          ]);
+
+          if (newPage) {
+            shortenerPage = newPage;
+            await shortenerPage.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+            console.log('  [STEP 0] Link clicked! New tab opened: ' + shortenerPage.url());
+            linkFound = true;
+          } else {
+            console.log('  [STEP 0] New tab did not open, navigating directly...');
+            const href = await linkHandle.evaluate((el) => el.href).catch(() => null);
+            if (href) {
+              shortenerPage = await browser.newPage();
+              await shortenerPage.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+              console.log('  [STEP 0] Navigated to: ' + shortenerPage.url());
+              linkFound = true;
+            }
+          }
+        } else {
+          console.log('  [STEP 0] Link not found (attempt ' + attempt + '), page may show login wall. Waiting...');
+          await sleep(5000);
+        }
+      } catch (e) {
+        if (cfg.debug) console.log('  step-0 error:', e && (e.message || e));
+        await sleep(3000);
+      }
+    }
+
+    if (!linkFound || !shortenerPage) {
+      console.log('  [STEP 0] Could not click tinyurl link.');
+      await page.screenshot({ path: 'screenshot_step0_' + Date.now() + '.png' }).catch(() => {});
+      return { tab: tabIndex, success: false, step: 0 };
+    }
+
+    page = shortenerPage;
+    await sleep(3000);
+  } catch (e) {
+    if (cfg.debug) console.log('  step-0 fatal error:', e && (e.message || e));
+    return { tab: tabIndex, success: false, step: 0, error: e && e.message };
+  }
+
+  // ---------------------------------------------------------------
+  // MAIN LOOP (chain clicking):
+  //   1. Scan the current page for a tinyurl link -> click it
+  //   2. Run the shortener flow (Open -> Next/Scroll -> Open ->
+  //      Continue -> Go to Link -> Open Link) on the resulting page
+  //   3. Repeat until no more tinyurl links are found
+  //
+  // Note: the FIRST tinyurl link was already clicked in STEP 0, so
+  // the first iteration here scans the page that link led to.
+  // ---------------------------------------------------------------
+  let chainDepth = 0;
+  let finalUrl = '';
+
+  while (chainDepth < MAX_CHAIN_DEPTH) {
+    // ---- Scan current page for the next tinyurl link ----
+    console.log('  [CHAIN] Scanning page for a tinyurl link... (' + page.url() + ')');
+    const nextLink = await findLinkByHrefOrText(page, LINK_TARGET);
+
+    if (!nextLink) {
+      if (chainDepth === 0) {
+        console.log('  [CHAIN] No tinyurl link found on the page the first link led to.');
+        console.log('  [CHAIN] Running shortener flow on current page anyway...');
+      } else {
+        console.log('  [CHAIN] No more tinyurl links found. Chain complete after ' + chainDepth + ' flow(s).');
+        break;
+      }
+    } else {
+      chainDepth++;
+      console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking...');
+      const [nextPage] = await Promise.all([
+        new Promise((resolve) => {
+          browser.once('targetcreated', async (target) => {
+            const p = await target.page();
+            resolve(p);
+          });
+          setTimeout(() => resolve(null), 10000);
+        }),
+        humanClick(page, nextLink, { debug: cfg.debug }),
+      ]);
+
+      if (nextPage) {
+        page = nextPage;
+        await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+        console.log('  [CHAIN] New tab opened: ' + page.url());
+      } else {
+        const href = await nextLink.evaluate((el) => el.href).catch(() => null);
+        if (href) {
+          await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+          console.log('  [CHAIN] Navigated to: ' + page.url());
+        } else {
+          console.log('  [CHAIN] Could not follow link. Ending chain.');
+          break;
+        }
+      }
+      await sleep(3000);
+    }
+
+    // ---- Run the shortener flow on the resulting page ----
+    console.log('\n  ===== Shortener flow #' + Math.max(chainDepth, 1) + ' on: ' + page.url() + ' =====');
+    const flowResult = await runShortenerFlow(page, cfg, tabIndex);
+    if (!flowResult.success) {
+      console.log('  [CHAIN] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
+    }
+    finalUrl = await page.url().catch(() => 'N/A');
+    console.log('  [CHAIN] Flow ended at: ' + finalUrl);
+
+    // Brief human-like pause before scanning for the next link
+    await humanMicroActions(page, cfg.randMinMax(4000, 9000), { debug: cfg.debug });
+  }
+
+  finalUrl = await page.url().catch(() => 'N/A');
+  console.log('  [DONE] Final URL after ' + chainDepth + ' chained flow(s): ' + finalUrl);
+  return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl, chainDepth: chainDepth };
+}
+
+// -----------------------------------------------------------------
+// The full shortener flow: Open -> Next/Scroll -> Open -> Continue
+// -> Go to Link -> Open Link, with human-like pauses throughout.
+// -----------------------------------------------------------------
+async function runShortenerFlow(page, cfg, tabIndex) {
+  // STEP 1: Wait and click Open
+  try {
+    console.log('  [STEP 1] On shortener page. Waiting before scanning for Open button...');
+    await sleep(5000);
+    const wait1 = cfg.randMinMax(cfg.step1WaitBeforeOpen.min, cfg.step1WaitBeforeOpen.max);
+    if (cfg.debug) console.log('  step-1 wait ~' + Math.round(wait1 / 1000) + 's before Open');
+    await humanMicroActions(page, wait1, { debug: cfg.debug });
+    console.log('  [STEP 1] Scanning page for Open button...');
+    const openButton = await findOpenButton(page, cfg.debug);
+    if (!openButton) {
+      console.log('  [STEP 1] No Open button found');
+      try {
+        await page.screenshot({ path: 'screenshot_step1_' + Date.now() + '.png' });
+      } catch (e) {}
+      return { success: false, step: 1 };
+    }
+    console.log('  [STEP 1] Found Open button! Clicking...');
+    const clicked = await humanClick(page, openButton, { debug: cfg.debug });
+    if (!clicked) {
+      console.log('  [STEP 1] Failed to click Open button');
+      return { success: false, step: 1 };
+    }
+    console.log('  [STEP 1] Open button CLICKED!');
+
+    const wait2 = cfg.randMinMax(cfg.step2WaitAfterOpen.min, cfg.step2WaitAfterOpen.max);
+    await humanMicroActions(page, wait2, { debug: cfg.debug });
+    await sleep(3000);
+
+    const nextButton = await findNextButton(page, cfg.debug);
+    if (nextButton) {
+      console.log('  [STEP 2] Found Next button! Clicking...');
+      await humanClick(page, nextButton, { debug: cfg.debug });
+      console.log('  [STEP 2] Next button CLICKED!');
+    }
+
+    const scrollDownAppears = await checkScrollDown(page, cfg.debug);
+    if (scrollDownAppears) {
+      console.log('  [STEP 2] Scroll Down appeared! Scrolling...');
+      await humanScroll(page, { maxBursts: 3, maxViewports: 1 });
+      console.log('  [STEP 2] Scrolled down!');
+    }
+
+    const wait3 = cfg.randMinMax(cfg.step2ScrollWait.min, cfg.step2ScrollWait.max);
+    await sleep(wait3);
+  } catch (e) {
+    if (cfg.debug) console.log('  step-1/2 error:', e && (e.message || e));
+    return { success: false, step: 1, error: e && e.message };
+  }
+
+  console.log('  [PAUSE] Resting between Step 2 and Step 3...');
+  await humanMicroActions(page, cfg.randMinMax(5000, 10000), { debug: cfg.debug });
+
+  // STEP 3: Click Open, reload, probability check
+  try {
+    const openButton2 = await findOpenButton(page, cfg.debug);
+    if (openButton2) {
+      console.log('  [STEP 3] Found Open button again! Clicking...');
+      await humanClick(page, openButton2, { debug: cfg.debug });
+      console.log('  [STEP 3] Open button CLICKED!');
+    }
+    console.log('  [STEP 3] Reloading page...');
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await sleep(5000);
+    const probCheck = cfg.checkProbability(cfg.step3Probability);
+    console.log('  [STEP 3] Probability check: ' + cfg.step3Probability + '% -> ' + (probCheck ? 'PASSED' : 'FAILED'));
+    if (probCheck) {
+      await humanScroll(page, { maxBursts: rand(2, 5), maxViewports: 2 });
+      console.log('  [STEP 3] Scrolled for humanize!');
+    }
+    const wait4 = cfg.randMinMax(cfg.step3WaitAfterClick.min, cfg.step3WaitAfterClick.max);
+    await sleep(wait4);
+  } catch (e) {
+    if (cfg.debug) console.log('  step-3 error:', e && (e.message || e));
+  }
+
+  console.log('  [PAUSE] Resting between Step 3 and Step 4...');
+  await humanMicroActions(page, cfg.randMinMax(3000, 8000), { debug: cfg.debug });
+
+  // STEP 4: Click Continue
+  try {
+    await sleep(2000);
+    const continueButton = await findContinueButton(page, cfg.debug);
+    if (continueButton) {
+      console.log('  [STEP 4] Found Continue button! Clicking...');
+      await humanClick(page, continueButton, { debug: cfg.debug });
+      console.log('  [STEP 4] Continue button CLICKED!');
+    }
+    const wait5 = cfg.randMinMax(cfg.step4WaitAfterContinue.min, cfg.step4WaitAfterContinue.max);
+    await sleep(wait5);
+  } catch (e) {
+    if (cfg.debug) console.log('  step-4 error:', e && (e.message || e));
+  }
+
+  console.log('  [PAUSE] Resting between Step 4 and Step 5...');
+  await humanMicroActions(page, cfg.randMinMax(3000, 7000), { debug: cfg.debug });
+
+  // STEP 5: Click Go to Link
+  try {
+    await sleep(2000);
+    const goToLinkButton = await findGoToLinkButton(page, cfg.debug);
+    if (goToLinkButton) {
+      console.log('  [STEP 5] Found Go to Link button! Clicking...');
+      await humanClick(page, goToLinkButton, { debug: cfg.debug });
+      console.log('  [STEP 5] Go to Link button CLICKED!');
+    }
+    const wait6 = cfg.randMinMax(cfg.step5WaitAfterGoToLink.min, cfg.step5WaitAfterGoToLink.max);
+    await sleep(wait6);
+  } catch (e) {
+    if (cfg.debug) console.log('  step-5 error:', e && (e.message || e));
+  }
+
+  console.log('  [PAUSE] Resting between Step 5 and Step 6...');
+  await humanMicroActions(page, cfg.randMinMax(3000, 8000), { debug: cfg.debug });
+
+  // STEP 6: Click Open Link + browse
+  try {
+    await sleep(2000);
+    const openLinkButton = await findOpenLinkButton(page, cfg.debug);
+    if (openLinkButton) {
+      console.log('  [STEP 6] Found Open Link button! Clicking...');
+      await humanClick(page, openLinkButton, { debug: cfg.debug });
+      console.log('  [STEP 6] Open Link button CLICKED!');
+    }
+    const browseDuration = cfg.randMinMax(3000, 15000);
+    await humanMicroActions(page, browseDuration, { debug: cfg.debug });
+  } catch (e) {
+    if (cfg.debug) console.log('  step-6 error:', e && (e.message || e));
+  }
+
+  return { success: true, step: 6 };
+}
+
+// Find an anchor whose href OR visible text contains the needle
+// (needed because X wraps links as t.co redirects — href won't contain 'tinyurl.com',
+//  only the displayed text does)
+async function findLinkByHrefOrText(root, needle) {
+  try {
+    const anchors = await root.$$('a').catch(() => []);
+    for (const a of anchors) {
+      const href = await a.evaluate((el) => el.href || '').catch(() => '');
+      const text = await a.evaluate((el) => el.textContent || '').catch(() => '');
+      if (href.includes(needle) || text.includes(needle)) {
+        const box = await a.boundingBox().catch(() => null);
+        if (box && box.width > 5 && box.height > 5) return a;
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function findOpenButton(page, debug) {
+  try {
+    const buttonHandle = await page.evaluateHandle(() => {
+      const allButtons = document.querySelectorAll('button');
+      const openButtons = [...allButtons].filter((button) =>
+        button.textContent.trim().toLowerCase() === 'open'
+      );
+      return openButtons.length > 0 ? openButtons[0] : null;
+    }).catch(() => null);
+
+    if (!buttonHandle) {
+      const buttons = await page.$$('button').catch(() => []);
+      for (const btn of buttons) {
+        try {
+          const text = await btn.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+          const lowerText = text.toLowerCase().trim();
+          if (lowerText === 'open' || lowerText.includes('open')) {
+            const box = await btn.boundingBox();
+            if (box && box.width > 10 && box.height > 5) { return btn; }
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+    const element = buttonHandle.asElement();
+    if (!element) return null;
+    const box = await element.boundingBox().catch(() => null);
+    if (!box || box.width < 10 || box.height < 5) return null;
+    return element;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function findNextButton(page, debug) {
+  try {
+    const buttons = await page.$$('button').catch(() => []);
+    for (const btn of buttons) {
+      try {
+        const text = await btn.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        if (text.toLowerCase().trim().includes('next')) {
+          const box = await btn.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return btn;
+        }
+      } catch (_) {}
+    }
+    const links = await page.$$('a').catch(() => []);
+    for (const link of links) {
+      try {
+        const text = await link.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        if (text.toLowerCase().trim().includes('next')) {
+          const box = await link.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return link;
+        }
+      } catch (_) {}
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+async function checkScrollDown(page, debug) {
+  try {
+    const elements = await page.$$('div, span, p, a, button').catch(() => []);
+    for (const el of elements) {
+      try {
+        const text = await el.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        if (text.toLowerCase().includes('scroll')) {
+          const box = await el.boundingBox();
+          if (box && box.width > 50 && box.height > 5) return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  } catch (e) { return false; }
+}
+
+async function findContinueButton(page, debug) {
+  try {
+    const buttons = await page.$$('button').catch(() => []);
+    for (const btn of buttons) {
+      try {
+        const text = await btn.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        if (text.toLowerCase().trim().includes('continue')) {
+          const box = await btn.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return btn;
+        }
+      } catch (_) {}
+    }
+    const links = await page.$$('a').catch(() => []);
+    for (const link of links) {
+      try {
+        const text = await link.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        if (text.toLowerCase().trim().includes('continue')) {
+          const box = await link.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return link;
+        }
+      } catch (_) {}
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+async function findGoToLinkButton(page, debug) {
+  try {
+    const buttons = await page.$$('button').catch(() => []);
+    for (const btn of buttons) {
+      try {
+        const text = await btn.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        const lower = text.toLowerCase().trim();
+        if (lower.includes('go to link') || lower.includes('goto') || lower.includes('visit')) {
+          const box = await btn.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return btn;
+        }
+      } catch (_) {}
+    }
+    const links = await page.$$('a').catch(() => []);
+    for (const link of links) {
+      try {
+        const text = await link.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        const lower = text.toLowerCase().trim();
+        if (lower.includes('go to link') || lower.includes('goto') || lower.includes('visit')) {
+          const box = await link.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return link;
+        }
+      } catch (_) {}
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+async function findOpenLinkButton(page, debug) {
+  try {
+    const buttons = await page.$$('button').catch(() => []);
+    for (const btn of buttons) {
+      try {
+        const text = await btn.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        const lower = text.toLowerCase().trim();
+        if (lower.includes('open link') || lower === 'open') {
+          const box = await btn.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return btn;
+        }
+      } catch (_) {}
+    }
+    const links = await page.$$('a').catch(() => []);
+    for (const link of links) {
+      try {
+        const text = await link.evaluate((node) => node.innerText || node.textContent || '').catch(() => '');
+        const lower = text.toLowerCase().trim();
+        if (lower.includes('open link') || lower === 'open') {
+          const box = await link.boundingBox();
+          if (box && box.width > 10 && box.height > 5) return link;
+        }
+      } catch (_) {}
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+module.exports = { runTabFlow };
