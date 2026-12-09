@@ -37,17 +37,33 @@ async function waitForPageReady(page, timeout = 30000) {
 // Cleans up its 'targetcreated' listener so retries don't leak
 // listeners or steal each other's popups. Resolves null if the click
 // navigated the same tab instead of opening a new one.
+//
+// FIX: Puppeteer v22+ Browser uses a mitt-based emitter with .off(),
+//      not Node's EventEmitter .removeListener(). Using removeListener
+//      throws "browser.removeListener is not a function" and kills the run.
 // -----------------------------------------------------------------
 async function clickAndCaptureNewPage(browser, page, handle, debug) {
   return await Promise.all([
     new Promise((resolve) => {
+      let settled = false;
       async function onTarget(target) {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        browser.removeListener('targetcreated', onTarget);
-        resolve(await target.page());
+        // FIX: use .off() instead of .removeListener()
+        browser.off('targetcreated', onTarget);
+        try {
+          const p = await target.page();
+          resolve(p);
+        } catch (e) {
+          resolve(null);
+        }
       }
       const timer = setTimeout(() => {
-        browser.removeListener('targetcreated', onTarget);
+        if (settled) return;
+        settled = true;
+        // FIX: use .off() instead of .removeListener()
+        browser.off('targetcreated', onTarget);
         resolve(null);
       }, 10000);
       browser.on('targetcreated', onTarget);
