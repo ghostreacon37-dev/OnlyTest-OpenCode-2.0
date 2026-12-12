@@ -2,9 +2,10 @@
 // Usage: node testbot.js <post_url> [options]
 //
 // <post_url>  : an x.com post URL or ANY website URL that contains a tinyurl link.
-//               The bot will hunt for and click the tinyurl link on that page,
-//               then follow the shortener flow (Open -> Continue -> etc.), reach
-//               the target website, and randomly browse it for 2-5 minutes.
+//               The bot will always hunt for and click tinyurl links on that page,
+//               then follow the shortener flow (Open -> Continue -> etc.), and keep
+//               chaining through any further tinyurl links it finds on each
+//               resulting page.
 
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -54,7 +55,7 @@ function usage() {
 
 Options: --confirm-owned (required), --debug, --runs=N, --interval=ms, --forever,
          --proxy, --proxy-file=F, --ua-file=F, --fixedInstances=N, --headless=false,
-         --browse-min=MIN --browse-max=MIN (random browse time on target site, minutes)`;
+         --browse-min=MIN --browse-max=MIN (destination browse time in minutes, default 2-5)`;
 }
 
 async function main() {
@@ -76,7 +77,7 @@ async function main() {
 
   console.log('Starting HumanBrowserBot - post: ' + config.postUrl);
   console.log('Target link type: tinyurl (always)');
-  console.log('Flow: tinyurl -> shortener flow -> target website -> random browse ' + config.browseTimeMin + '-' + config.browseTimeMax + ' min -> terminate');
+  console.log('Chain clicking: enabled - will follow tinyurl -> shortener flow -> next tinyurl, repeatedly');
   console.log('Runs: ' + cfg_parsed.runs + (cfg_parsed.forever ? ' (forever)' : '') + ', interval=' + cfg_parsed.interval + 'ms');
   console.log('Proxy mode: ' + (cfg_parsed.proxyMode ? 'enabled' : 'disabled'));
   console.log('Tabs: 1 (testing mode - patient)');
@@ -108,7 +109,7 @@ async function main() {
     results.forEach((r) => {
       if (r.status === 'fulfilled') {
         const v = r.value;
-        console.log(' - tab' + v.tab + ': success=' + v.success + ' step=' + v.step + ' finalUrl=' + (v.finalUrl || 'N/A'));
+        console.log(' - tab' + v.tab + ': success=' + v.success + ' step=' + v.step + ' chainDepth=' + (v.chainDepth || 0) + ' url=' + (v.finalUrl || 'N/A'));
       } else {
         console.log(' - tab failed:', r.reason);
       }
