@@ -2,10 +2,9 @@
 // Usage: node testbot.js <post_url> [options]
 //
 // <post_url>  : an x.com post URL or ANY website URL that contains a tinyurl link.
-//               The bot will always hunt for and click tinyurl links on that page,
-//               then follow the shortener flow (Open -> Continue -> etc.), and keep
-//               chaining through any further tinyurl links it finds on each
-//               resulting page.
+//               The bot will hunt for and click the tinyurl link on that page,
+//               then follow the shortener flow (Open -> Continue -> etc.), reach
+//               the target website, and randomly browse it for 2-5 minutes.
 
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -33,6 +32,8 @@ function parseArgs() {
       else if (key === 'fixedInstances') result.fixedInstances = parseInt(value);
       else if (key === 'minTabs') result.minTabs = parseInt(value);
       else if (key === 'maxTabs') result.maxTabs = parseInt(value);
+      else if (key === 'browse-min') result.browseMin = parseFloat(value);
+      else if (key === 'browse-max') result.browseMax = parseFloat(value);
     } else if (!result.postUrl) {
       result.postUrl = args[i];
     }
@@ -52,7 +53,8 @@ function usage() {
                   The bot always targets tinyurl links for clicking.
 
 Options: --confirm-owned (required), --debug, --runs=N, --interval=ms, --forever,
-         --proxy, --proxy-file=F, --ua-file=F, --fixedInstances=N, --headless=false`;
+         --proxy, --proxy-file=F, --ua-file=F, --fixedInstances=N, --headless=false,
+         --browse-min=MIN --browse-max=MIN (random browse time on target site, minutes)`;
 }
 
 async function main() {
@@ -69,10 +71,12 @@ async function main() {
   const config = cfg;
   config.postUrl = cfg_parsed.postUrl;
   config.debug = cfg_parsed.debug || false;
+  if (cfg_parsed.browseMin) config.browseTimeMin = cfg_parsed.browseMin;
+  if (cfg_parsed.browseMax) config.browseTimeMax = cfg_parsed.browseMax;
 
   console.log('Starting HumanBrowserBot - post: ' + config.postUrl);
   console.log('Target link type: tinyurl (always)');
-  console.log('Chain clicking: enabled - will follow tinyurl -> shortener flow -> next tinyurl, repeatedly');
+  console.log('Flow: tinyurl -> shortener flow -> target website -> random browse ' + config.browseTimeMin + '-' + config.browseTimeMax + ' min -> terminate');
   console.log('Runs: ' + cfg_parsed.runs + (cfg_parsed.forever ? ' (forever)' : '') + ', interval=' + cfg_parsed.interval + 'ms');
   console.log('Proxy mode: ' + (cfg_parsed.proxyMode ? 'enabled' : 'disabled'));
   console.log('Tabs: 1 (testing mode - patient)');
@@ -104,7 +108,7 @@ async function main() {
     results.forEach((r) => {
       if (r.status === 'fulfilled') {
         const v = r.value;
-        console.log(' - tab' + v.tab + ': success=' + v.success + ' step=' + v.step + ' chainDepth=' + (v.chainDepth || 0) + ' url=' + (v.finalUrl || 'N/A'));
+        console.log(' - tab' + v.tab + ': success=' + v.success + ' step=' + v.step + ' finalUrl=' + (v.finalUrl || 'N/A'));
       } else {
         console.log(' - tab failed:', r.reason);
       }
