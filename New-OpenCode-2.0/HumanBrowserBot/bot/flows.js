@@ -89,6 +89,98 @@ async function clickAndCaptureNewPage(browser, page, handle, debug) {
   ]);
 }
 
+
+// -----------------------------------------------------------------
+// Dismiss browser notification permission popups ("Show notifications"
+// with Block/Allow buttons) that can intercept clicks on the page.
+// -----------------------------------------------------------------
+async function dismissNotificationPopup(page) {
+  try {
+    // Common notification prompt button selectors (Chrome permission bubble)
+    const dismissed = await page.evaluate(() => {
+      const keywords = ['block', 'deny', 'no thanks', 'not now', 'tutup', 'blokir', 'izinkan'];
+      const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
+      for (const btn of candidates) {
+        const text = (btn.textContent || '').trim().toLowerCase();
+        if (keywords.some((k) => text === k || text.startsWith(k))) {
+          btn.click();
+          return text;
+        }
+      }
+      return null;
+    }).catch(() => null);
+    if (dismissed) {
+      console.log('  [POPUP] Dismissed notification prompt ("' + dismissed + '")');
+      await sleep(rand(500, 1200));
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+// -----------------------------------------------------------------
+// Robust click: dismiss popups, scroll into view, re-check bounds,
+// click via coordinates, then VERIFY the click did something.
+// Falls back to native elementHandle.click() up to 3 times.
+// -----------------------------------------------------------------
+async function clickButtonRobust(page, handle, debug, label) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await dismissNotificationPopup(page);
+
+      // Re-scroll into view and get fresh bounds right before clicking
+      await handle.evaluate((node) => node.scrollIntoView({ behavior: 'instant', block: 'center' })).catch(() => {});
+      await sleep(rand(300, 700));
+
+      // Check the element is still attached & visible
+      const stillThere = await handle.evaluate((node) => {
+        const r = node.getBoundingClientRect();
+        return r.width > 5 && r.height > 5 && r.bottom > 0 && r.top < window.innerHeight;
+      }).catch(() => false);
+      if (!stillThere) {
+        if (debug) console.log('  robust-click(' + label + '): element not visible on attempt ' + attempt);
+        await sleep(rand(500, 1000));
+        continue;
+      }
+
+      // Attempt 1: coordinate-based human click
+      if (attempt === 1) {
+        await humanClick(page, handle, { debug });
+      } else {
+        // Attempts 2-3: native click (bypasses overlay/coordinate issues)
+        await handle.click().catch(() => {});
+      }
+
+      await sleep(rand(800, 1500));
+
+      // Verify: element gone, disabled, or page navigated/reloaded
+      const verified = await handle.evaluate((node) => {
+        if (!node.isConnected) return true;
+        const r = node.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return true;
+        if (node.disabled) return true;
+        // Style hidden?
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return true;
+        return false;
+      }).catch(() => true); // if evaluate fails (detached), treat as clicked
+
+      if (verified) {
+        if (debug) console.log('  robust-click(' + label + '): verified on attempt ' + attempt);
+        return true;
+      }
+
+      if (debug) console.log('  robust-click(' + label + '): attempt ' + attempt + ' did not take effect, retrying...');
+      await sleep(rand(600, 1200));
+    } catch (e) {
+      if (debug) console.log('  robust-click(' + label + ') error:', e && e.message);
+      await sleep(rand(500, 1000));
+    }
+  }
+  console.log('  robust-click(' + label + '): all attempts failed');
+  return false;
+}
+
 async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUrl }) {
   const started = Date.now();
   const cfg = passedCfg || require('../config');
@@ -389,7 +481,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
       return { success: false, step: 1 };
     }
     console.log('  [STEP 1] Found Open button! Clicking...');
-    const clicked = await humanClick(page, openButton, { debug: cfg.debug });
+    const clicked = await clickButtonRobust(page, openButton, cfg.debug, 'step1-open');
     if (!clicked) {
       console.log('  [STEP 1] Failed to click Open button');
       return { success: false, step: 1 };
@@ -403,7 +495,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const nextButton = await findNextButton(page, cfg.debug);
     if (nextButton) {
       console.log('  [STEP 2] Found Next button! Clicking...');
-      await humanClick(page, nextButton, { debug: cfg.debug });
+      await clickButtonRobust(page, nextButton, cfg.debug, 'step2-next');
       console.log('  [STEP 2] Next button CLICKED!');
     }
 
@@ -429,7 +521,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const openButton2 = await findOpenButton(page, cfg.debug);
     if (openButton2) {
       console.log('  [STEP 3] Found Open button again! Clicking...');
-      await humanClick(page, openButton2, { debug: cfg.debug });
+      await clickButtonRobust(page, openButton2, cfg.debug, 'step3-open');
       console.log('  [STEP 3] Open button CLICKED!');
     }
     console.log('  [STEP 3] Reloading page...');
@@ -456,7 +548,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const continueButton = await findContinueButton(page, cfg.debug);
     if (continueButton) {
       console.log('  [STEP 4] Found Continue button! Clicking...');
-      await humanClick(page, continueButton, { debug: cfg.debug });
+      await clickButtonRobust(page, continueButton, cfg.debug, 'step4-continue');
       console.log('  [STEP 4] Continue button CLICKED!');
     }
     const wait5 = cfg.randMinMax(cfg.step4WaitAfterContinue.min, cfg.step4WaitAfterContinue.max);
@@ -474,7 +566,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const goToLinkButton = await findGoToLinkButton(page, cfg.debug);
     if (goToLinkButton) {
       console.log('  [STEP 5] Found Go to Link button! Clicking...');
-      await humanClick(page, goToLinkButton, { debug: cfg.debug });
+      await clickButtonRobust(page, goToLinkButton, cfg.debug, 'step5-gotolink');
       console.log('  [STEP 5] Go to Link button CLICKED!');
     }
     const wait6 = cfg.randMinMax(cfg.step5WaitAfterGoToLink.min, cfg.step5WaitAfterGoToLink.max);
@@ -492,7 +584,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const openLinkButton = await findOpenLinkButton(page, cfg.debug);
     if (openLinkButton) {
       console.log('  [STEP 6] Found Open Link button! Clicking...');
-      await humanClick(page, openLinkButton, { debug: cfg.debug });
+      await clickButtonRobust(page, openLinkButton, cfg.debug, 'step6-openlink');
       console.log('  [STEP 6] Open Link button CLICKED!');
     }
     const browseDuration = cfg.randMinMax(3000, 15000);
