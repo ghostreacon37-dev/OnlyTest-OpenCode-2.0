@@ -158,7 +158,8 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
     }
 
     page = shortenerPage;
-    await sleep(3000);
+    // Reduced gap between Step 0 and Step 1: 3-6 seconds
+    await sleep(rand(3000, 6000));
   } catch (e) {
     if (cfg.debug) console.log('  step-0 fatal error:', e && (e.message || e));
     return { tab: tabIndex, success: false, step: 0, error: e && e.message };
@@ -242,7 +243,157 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
 
   finalUrl = page.url();
   console.log('  [DONE] Final URL after ' + chainDepth + ' chained flow(s): ' + finalUrl);
+
+  // ---------------------------------------------------------------
+  // DESTINATION REACHED — no more tinyurl links.
+  // Browse the website naturally for 2-5 minutes: randomly open
+  // other posts, keep scrolling. If an ad opens on clicking a post,
+  // go back to the page before the ad and continue scrolling.
+  // Then terminate.
+  // ---------------------------------------------------------------
+  console.log('  [BROWSE] No tinyurl links left. Browsing destination for 2-5 minutes...');
+  await browseDestination(page, browser, cfg, tabIndex);
+
   return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl, chainDepth: chainDepth };
+}
+
+// -----------------------------------------------------------------
+// Natural browsing after reaching the destination:
+//   - Randomly open other posts on the site (same tab)
+//   - Scroll randomly for a total of 2-5 minutes
+//   - If an ad opens when clicking a post, go back to the pre-ad
+//     page and keep scrolling
+//   - Then terminate (return to caller)
+// -----------------------------------------------------------------
+async function browseDestination(page, browser, cfg, tabIndex) {
+  const totalBrowseMs = rand(2 * 60 * 1000, 5 * 60 * 1000); // 2-5 minutes
+  const browseStart = Date.now();
+  let postClicks = 0;
+  const MAX_POST_CLICKS = 8;
+
+  console.log('  [BROWSE] Total browse time: ~' + Math.round(totalBrowseMs / 60000) + ' min');
+
+  while (Date.now() - browseStart < totalBrowseMs) {
+    // --- Scroll randomly for a chunk of time ---
+    const scrollChunk = rand(20000, 45000); // 20-45s of scrolling per chunk
+    console.log('  [BROWSE] Scrolling for ~' + Math.round(scrollChunk / 1000) + 's...');
+    const chunkStart = Date.now();
+    while (Date.now() - chunkStart < scrollChunk) {
+      await humanScroll(page, { maxBursts: rand(2, 4), maxViewports: 1 });
+      await humanMicroActions(page, rand(2000, 5000), { debug: cfg.debug });
+      if (Date.now() - browseStart >= totalBrowseMs) break;
+    }
+    if (Date.now() - browseStart >= totalBrowseMs) break;
+
+    // --- Try to randomly open another post on the site ---
+    if (postClicks >= MAX_POST_CLICKS) {
+      console.log('  [BROWSE] Max post clicks reached, just scrolling...');
+      continue;
+    }
+
+    const postLink = await findRandomPostLink(page);
+    if (!postLink) {
+      console.log('  [BROWSE] No post links found, continuing to scroll...');
+      continue;
+    }
+
+    postClicks++;
+    const preClickUrl = page.url();
+    console.log('  [BROWSE] Opening random post #' + postClicks + ' (same tab)...');
+
+    // Detect ad: if a NEW TAB opens, it's likely an ad — close it and go back
+    const [possibleAdPage] = await clickAndCaptureNewPage(browser, page, postLink, cfg.debug);
+    if (possibleAdPage) {
+      // Ad opened in a new tab — close it and return to the pre-ad page
+      console.log('  [BROWSE] Ad detected (new tab: ' + possibleAdPage.url() + '). Closing ad and going back...');
+      await possibleAdPage.close().catch(() => {});
+      // Make sure we're still on the pre-ad page
+      if (page.url() !== preClickUrl) {
+        await page.goto(preClickUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      }
+      await sleep(rand(1000, 2500));
+      continue;
+    }
+
+    // Same-tab navigation happened — check if we landed on an ad
+    await sleep(rand(2000, 4000));
+    const newUrl = page.url();
+    if (isLikelyAdUrl(newUrl, preClickUrl)) {
+      console.log('  [BROWSE] Ad detected (navigated to: ' + newUrl + '). Going back...');
+      await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      await sleep(rand(1000, 2500));
+      continue;
+    }
+
+    console.log('  [BROWSE] Now on post: ' + newUrl);
+    // Read the post a bit
+    await humanMicroActions(page, rand(8000, 20000), { debug: cfg.debug });
+    // Go back to the main listing to continue browsing
+    await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    await sleep(rand(1500, 3500));
+  }
+
+  const browsedSecs = Math.round((Date.now() - browseStart) / 1000);
+  console.log('  [BROWSE] Finished browsing after ' + browsedSecs + 's, ' + postClicks + ' post(s) visited. Terminating.');
+}
+
+// Heuristic: URL looks like an ad if the domain changed completely
+// and the new domain is a known ad network / popup pattern
+function isLikelyAdUrl(newUrl, oldUrl) {
+  try {
+    const n = new URL(newUrl);
+    const o = new URL(oldUrl);
+    if (n.hostname === o.hostname) return false;
+    const adPatterns = [
+      'doubleclick', 'googlesyndication', 'adservice', 'popads',
+      'adnxs', 'adsystem', 'tracking', 'redirect', 'clk', 'pop',
+      'offer', 'promo', 'deal', 'click', 'out', 'jump',
+    ];
+    const host = n.hostname.toLowerCase();
+    return adPatterns.some((p) => host.includes(p));
+  } catch (_) {
+    return false;
+  }
+}
+
+// Find a random clickable post/article link on the current page.
+// Prefers links that look like posts (inside articles, with text content).
+async function findRandomPostLink(page) {
+  try {
+    const candidates = await page.evaluate(() => {
+      const links = Array.from(document.querySelectorAll('a'));
+      const results = [];
+      for (const a of links) {
+        const href = a.href || '';
+        if (!href || href.startsWith('javascript:') || href === '#') continue;
+        const text = (a.textContent || '').trim();
+        const rect = a.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 10) continue; // not visible/clickable
+        // Prefer links with some text (likely post titles) over bare icons
+        const score = text.length > 15 ? 2 : text.length > 0 ? 1 : 0;
+        results.push({ href, score, text: text.slice(0, 60) });
+      }
+      return results;
+    }).catch(() => []);
+
+    if (!candidates.length) return null;
+
+    // Pick randomly among the better-scoring links
+    const good = candidates.filter((c) => c.score >= 1);
+    const pool = good.length ? good : candidates;
+    const pick = pool[rand(0, pool.length - 1)];
+
+    // Find the matching element handle
+    const anchors = await page.$$('a');
+    for (const a of anchors) {
+      const href = await a.evaluate((el) => el.href || '').catch(() => '');
+      if (href === pick.href) {
+        const box = await a.boundingBox().catch(() => null);
+        if (box && box.width > 5 && box.height > 5) return a;
+      }
+    }
+  } catch (e) {}
+  return null;
 }
 
 // -----------------------------------------------------------------
