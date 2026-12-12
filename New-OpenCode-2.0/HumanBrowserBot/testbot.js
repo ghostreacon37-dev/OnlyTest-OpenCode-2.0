@@ -33,8 +33,6 @@ function parseArgs() {
       else if (key === 'fixedInstances') result.fixedInstances = parseInt(value);
       else if (key === 'minTabs') result.minTabs = parseInt(value);
       else if (key === 'maxTabs') result.maxTabs = parseInt(value);
-      else if (key === 'browse-min') result.browseMin = parseFloat(value);
-      else if (key === 'browse-max') result.browseMax = parseFloat(value);
     } else if (!result.postUrl) {
       result.postUrl = args[i];
     }
@@ -54,8 +52,7 @@ function usage() {
                   The bot always targets tinyurl links for clicking.
 
 Options: --confirm-owned (required), --debug, --runs=N, --interval=ms, --forever,
-         --proxy, --proxy-file=F, --ua-file=F, --fixedInstances=N, --headless=false,
-         --browse-min=MIN --browse-max=MIN (destination browse time in minutes, default 2-5)`;
+         --proxy, --proxy-file=F, --ua-file=F, --fixedInstances=N, --headless=false`;
 }
 
 async function main() {
@@ -72,8 +69,6 @@ async function main() {
   const config = cfg;
   config.postUrl = cfg_parsed.postUrl;
   config.debug = cfg_parsed.debug || false;
-  if (cfg_parsed.browseMin) config.browseTimeMin = cfg_parsed.browseMin;
-  if (cfg_parsed.browseMax) config.browseTimeMax = cfg_parsed.browseMax;
 
   console.log('Starting HumanBrowserBot - post: ' + config.postUrl);
   console.log('Target link type: tinyurl (always)');
@@ -98,7 +93,7 @@ async function main() {
     for (let t = 0; t < tabCount; t++) {
       const browser = await puppeteer.launch({
         headless: cfg_parsed.headless !== false,
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-notifications'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
       });
       const page = await browser.newPage();
       await page.setViewport({ width: 1366, height: 768 });
