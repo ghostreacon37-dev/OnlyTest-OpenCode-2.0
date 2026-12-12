@@ -98,7 +98,7 @@ async function main() {
     for (let t = 0; t < tabCount; t++) {
       const browser = await puppeteer.launch({
         headless: cfg_parsed.headless !== false,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-notifications'],
       });
       const page = await browser.newPage();
       await page.setViewport({ width: 1366, height: 768 });
