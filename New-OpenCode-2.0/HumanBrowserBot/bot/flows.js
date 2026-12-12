@@ -1,16 +1,18 @@
 // flows.js - Step orchestration for HumanBrowserBot
 // MODIFIED:
 //  - Step 0: opens the user-provided post URL (x.com or any site) and clicks a tinyurl link
-//  - Chain clicking: after the first tinyurl (x.com), clicks the NEXT tinyurl found
+//  - Chain clicking: scans the resulting page for another tinyurl link and clicks it
 //  - Shortener flow: Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
-//  - After the flow reaches the target website, browses it randomly for 2-5 minutes
-//    (configurable via cfg.browseTimeMin / cfg.browseTimeMax), then terminates.
+//  - The scan -> click -> shortener flow cycle repeats (up to MAX_CHAIN_DEPTH times)
+//    until no more tinyurl links are found on the resulting pages.
 const { humanClick, humanScroll, humanMicroActions, humanHover, humanTextSelection } = require('./humanActions');
 const { sleep, rand } = require('./utils');
 const cfg = require('../config');
 
 // Links we always hunt for and click
 const LINK_TARGET = 'tinyurl.com';
+// Safety cap so we never loop forever
+const MAX_CHAIN_DEPTH = 10;
 
 // -----------------------------------------------------------------
 // Click a link in the SAME tab (no new-tab capture). Waits for the
@@ -89,98 +91,6 @@ async function clickAndCaptureNewPage(browser, page, handle, debug) {
   ]);
 }
 
-
-// -----------------------------------------------------------------
-// Dismiss browser notification permission popups ("Show notifications"
-// with Block/Allow buttons) that can intercept clicks on the page.
-// -----------------------------------------------------------------
-async function dismissNotificationPopup(page) {
-  try {
-    // Common notification prompt button selectors (Chrome permission bubble)
-    const dismissed = await page.evaluate(() => {
-      const keywords = ['block', 'deny', 'no thanks', 'not now', 'tutup', 'blokir', 'izinkan'];
-      const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
-      for (const btn of candidates) {
-        const text = (btn.textContent || '').trim().toLowerCase();
-        if (keywords.some((k) => text === k || text.startsWith(k))) {
-          btn.click();
-          return text;
-        }
-      }
-      return null;
-    }).catch(() => null);
-    if (dismissed) {
-      console.log('  [POPUP] Dismissed notification prompt ("' + dismissed + '")');
-      await sleep(rand(500, 1200));
-      return true;
-    }
-  } catch (_) {}
-  return false;
-}
-
-// -----------------------------------------------------------------
-// Robust click: dismiss popups, scroll into view, re-check bounds,
-// click via coordinates, then VERIFY the click did something.
-// Falls back to native elementHandle.click() up to 3 times.
-// -----------------------------------------------------------------
-async function clickButtonRobust(page, handle, debug, label) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      await dismissNotificationPopup(page);
-
-      // Re-scroll into view and get fresh bounds right before clicking
-      await handle.evaluate((node) => node.scrollIntoView({ behavior: 'instant', block: 'center' })).catch(() => {});
-      await sleep(rand(300, 700));
-
-      // Check the element is still attached & visible
-      const stillThere = await handle.evaluate((node) => {
-        const r = node.getBoundingClientRect();
-        return r.width > 5 && r.height > 5 && r.bottom > 0 && r.top < window.innerHeight;
-      }).catch(() => false);
-      if (!stillThere) {
-        if (debug) console.log('  robust-click(' + label + '): element not visible on attempt ' + attempt);
-        await sleep(rand(500, 1000));
-        continue;
-      }
-
-      // Attempt 1: coordinate-based human click
-      if (attempt === 1) {
-        await humanClick(page, handle, { debug });
-      } else {
-        // Attempts 2-3: native click (bypasses overlay/coordinate issues)
-        await handle.click().catch(() => {});
-      }
-
-      await sleep(rand(800, 1500));
-
-      // Verify: element gone, disabled, or page navigated/reloaded
-      const verified = await handle.evaluate((node) => {
-        if (!node.isConnected) return true;
-        const r = node.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return true;
-        if (node.disabled) return true;
-        // Style hidden?
-        const style = window.getComputedStyle(node);
-        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return true;
-        return false;
-      }).catch(() => true); // if evaluate fails (detached), treat as clicked
-
-      if (verified) {
-        if (debug) console.log('  robust-click(' + label + '): verified on attempt ' + attempt);
-        return true;
-      }
-
-      if (debug) console.log('  robust-click(' + label + '): attempt ' + attempt + ' did not take effect, retrying...');
-      await sleep(rand(600, 1200));
-    } catch (e) {
-      if (debug) console.log('  robust-click(' + label + ') error:', e && e.message);
-      await sleep(rand(500, 1000));
-    }
-  }
-  console.log('  robust-click(' + label + '): all attempts failed');
-  return false;
-}
-
 async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUrl }) {
   const started = Date.now();
   const cfg = passedCfg || require('../config');
@@ -248,6 +158,7 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
     }
 
     page = shortenerPage;
+    await sleep(3000);
     // Reduced gap between Step 0 and Step 1: 3-6 seconds
     await sleep(rand(3000, 6000));
   } catch (e) {
@@ -256,53 +167,83 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
   }
 
   // ---------------------------------------------------------------
-  // CHAIN: The first tinyurl (from x.com) was clicked in STEP 0.
-  // Now click the NEXT tinyurl link found on the resulting page,
-  // then run the shortener flow ONCE on that page. After the flow
-  // completes (Open Link clicked -> target website reached), go
-  // straight to browsing the destination. No further tinyurl scanning.
+  // MAIN LOOP (chain clicking):
+  //   1. Scan the current page for a tinyurl link -> click it
+  //   2. Run the shortener flow (Open -> Next/Scroll -> Open ->
+  //      Continue -> Go to Link -> Open Link) on the resulting page
+  //   3. Repeat until no more tinyurl links are found
+  //
+  // Note: the FIRST tinyurl link was already clicked in STEP 0, so
+  // the first iteration here scans the page that link led to.
   // ---------------------------------------------------------------
   let chainDepth = 0;
   let finalUrl = '';
 
-  // ---- Click the next tinyurl link on the current page ----
-  console.log('  [CHAIN] Scanning page for the next tinyurl link... (' + page.url() + ')');
-  const nextTinyurl = await findLinkByHrefOrText(page, LINK_TARGET);
+  while (chainDepth < MAX_CHAIN_DEPTH) {
+    // ---- Scan current page for the next link (prefer tinyurl) ----
+    console.log('  [CHAIN] Scanning page for a link... (' + page.url() + ')');
+    let nextLink = await findLinkByHrefOrText(page, LINK_TARGET);
+    let isTinyurl = !!nextLink;
 
-  if (nextTinyurl) {
-    chainDepth++;
-    console.log('  [CHAIN] Found next tinyurl link! Clicking (new tab)...');
-    const [nextPage] = await clickAndCaptureNewPage(browser, page, nextTinyurl, cfg.debug);
-
-    if (nextPage) {
-      page = nextPage;
-      await waitForPageReady(page);
-      console.log('  [CHAIN] New tab opened: ' + page.url());
-    } else {
-      const href = await nextTinyurl.evaluate((el) => el.href).catch(() => null);
-      if (href) {
-        await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-        console.log('  [CHAIN] Navigated to: ' + page.url());
-      } else {
-        console.log('  [CHAIN] Could not follow next tinyurl link. Running flow on current page.');
-      }
+    if (!nextLink) {
+      // No tinyurl link — look for any other clickable link on the page
+      nextLink = await findAnyLink(page);
+      isTinyurl = false;
     }
-    await sleep(1500);
-  } else {
-    console.log('  [CHAIN] No further tinyurl link found. Running shortener flow on current page.');
+
+    if (!nextLink) {
+      if (chainDepth === 0) {
+        console.log('  [CHAIN] No link found on the page the first link led to.');
+        console.log('  [CHAIN] Running shortener flow on current page anyway...');
+      } else {
+        console.log('  [CHAIN] No more links found. Chain complete after ' + chainDepth + ' flow(s).');
+        break;
+      }
+    } else {
+      chainDepth++;
+      if (isTinyurl) {
+        // tinyurl links open in a NEW tab
+        console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking (new tab)...');
+        const [nextPage] = await clickAndCaptureNewPage(browser, page, nextLink, cfg.debug);
+
+        if (nextPage) {
+          page = nextPage;
+          await waitForPageReady(page);
+          console.log('  [CHAIN] New tab opened: ' + page.url());
+        } else {
+          const href = await nextLink.evaluate((el) => el.href).catch(() => null);
+          if (href) {
+            await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+            console.log('  [CHAIN] Navigated to: ' + page.url());
+          } else {
+            console.log('  [CHAIN] Could not follow link. Ending chain.');
+            break;
+          }
+        }
+      } else {
+        // Non-tinyurl links open in the SAME tab
+        console.log('  [CHAIN] Found non-tinyurl link #' + chainDepth + '! Clicking (same tab)...');
+        await clickAndNavigateSameTab(page, nextLink, cfg.debug);
+        console.log('  [CHAIN] Same-tab navigation to: ' + page.url());
+      }
+      await sleep(1500);
+    }
+
+    // ---- Run the shortener flow on the resulting page ----
+    console.log('\n  ===== Shortener flow #' + Math.max(chainDepth, 1) + ' on: ' + page.url() + ' =====');
+    const flowResult = await runShortenerFlow(page, cfg, tabIndex);
+    if (!flowResult.success) {
+      console.log('  [CHAIN] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
+    }
+    finalUrl = page.url();
+    console.log('  [CHAIN] Flow ended at: ' + finalUrl);
+
+    // Brief human-like pause before scanning for the next link
+    await humanMicroActions(page, cfg.randMinMax(4000, 9000), { debug: cfg.debug });
   }
 
-  // ---- Run the shortener flow ONCE on the resulting page ----
-  console.log('\n  ===== Shortener flow on: ' + page.url() + ' =====');
-  const flowResult = await runShortenerFlow(page, cfg, tabIndex);
-  if (!flowResult.success) {
-    console.log('  [CHAIN] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
-  }
   finalUrl = page.url();
-  console.log('  [CHAIN] Flow ended at: ' + finalUrl);
-
-  // Brief human-like pause before browsing the destination
-  await humanMicroActions(page, cfg.randMinMax(4000, 9000), { debug: cfg.debug });
+  console.log('  [DONE] Final URL after ' + chainDepth + ' chained flow(s): ' + finalUrl);
 
   // ---------------------------------------------------------------
   // DESTINATION REACHED — no more tinyurl links.
@@ -326,15 +267,12 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
 //   - Then terminate (return to caller)
 // -----------------------------------------------------------------
 async function browseDestination(page, browser, cfg, tabIndex) {
-  // Browse time from config (minutes), configurable via --browse-min / --browse-max
-  const browseMinMs = (cfg.browseTimeMin !== undefined ? cfg.browseTimeMin : 2) * 60 * 1000;
-  const browseMaxMs = (cfg.browseTimeMax !== undefined ? cfg.browseTimeMax : 5) * 60 * 1000;
-  const totalBrowseMs = rand(browseMinMs, browseMaxMs);
+  const totalBrowseMs = rand(2 * 60 * 1000, 5 * 60 * 1000); // 2-5 minutes
   const browseStart = Date.now();
   let postClicks = 0;
   const MAX_POST_CLICKS = 8;
 
-  console.log('  [BROWSE] Total browse time: ~' + Math.round(totalBrowseMs / 60000) + ' min (range ' + (cfg.browseTimeMin !== undefined ? cfg.browseTimeMin : 2) + '-' + (cfg.browseTimeMax !== undefined ? cfg.browseTimeMax : 5) + ' min)');
+  console.log('  [BROWSE] Total browse time: ~' + Math.round(totalBrowseMs / 60000) + ' min');
 
   while (Date.now() - browseStart < totalBrowseMs) {
     // --- Scroll randomly for a chunk of time ---
@@ -481,7 +419,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
       return { success: false, step: 1 };
     }
     console.log('  [STEP 1] Found Open button! Clicking...');
-    const clicked = await clickButtonRobust(page, openButton, cfg.debug, 'step1-open');
+    const clicked = await humanClick(page, openButton, { debug: cfg.debug });
     if (!clicked) {
       console.log('  [STEP 1] Failed to click Open button');
       return { success: false, step: 1 };
@@ -495,7 +433,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const nextButton = await findNextButton(page, cfg.debug);
     if (nextButton) {
       console.log('  [STEP 2] Found Next button! Clicking...');
-      await clickButtonRobust(page, nextButton, cfg.debug, 'step2-next');
+      await humanClick(page, nextButton, { debug: cfg.debug });
       console.log('  [STEP 2] Next button CLICKED!');
     }
 
@@ -521,7 +459,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const openButton2 = await findOpenButton(page, cfg.debug);
     if (openButton2) {
       console.log('  [STEP 3] Found Open button again! Clicking...');
-      await clickButtonRobust(page, openButton2, cfg.debug, 'step3-open');
+      await humanClick(page, openButton2, { debug: cfg.debug });
       console.log('  [STEP 3] Open button CLICKED!');
     }
     console.log('  [STEP 3] Reloading page...');
@@ -548,7 +486,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const continueButton = await findContinueButton(page, cfg.debug);
     if (continueButton) {
       console.log('  [STEP 4] Found Continue button! Clicking...');
-      await clickButtonRobust(page, continueButton, cfg.debug, 'step4-continue');
+      await humanClick(page, continueButton, { debug: cfg.debug });
       console.log('  [STEP 4] Continue button CLICKED!');
     }
     const wait5 = cfg.randMinMax(cfg.step4WaitAfterContinue.min, cfg.step4WaitAfterContinue.max);
@@ -566,7 +504,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const goToLinkButton = await findGoToLinkButton(page, cfg.debug);
     if (goToLinkButton) {
       console.log('  [STEP 5] Found Go to Link button! Clicking...');
-      await clickButtonRobust(page, goToLinkButton, cfg.debug, 'step5-gotolink');
+      await humanClick(page, goToLinkButton, { debug: cfg.debug });
       console.log('  [STEP 5] Go to Link button CLICKED!');
     }
     const wait6 = cfg.randMinMax(cfg.step5WaitAfterGoToLink.min, cfg.step5WaitAfterGoToLink.max);
@@ -584,7 +522,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
     const openLinkButton = await findOpenLinkButton(page, cfg.debug);
     if (openLinkButton) {
       console.log('  [STEP 6] Found Open Link button! Clicking...');
-      await clickButtonRobust(page, openLinkButton, cfg.debug, 'step6-openlink');
+      await humanClick(page, openLinkButton, { debug: cfg.debug });
       console.log('  [STEP 6] Open Link button CLICKED!');
     }
     const browseDuration = cfg.randMinMax(3000, 15000);
