@@ -1,18 +1,19 @@
 // flows.js - Step orchestration for HumanBrowserBot
 // MODIFIED:
 //  - Step 0: opens the user-provided post URL (x.com or any site) and clicks a tinyurl link
-//  - Chain clicking: scans the resulting page for another tinyurl link and clicks it
 //  - Shortener flow: Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
-//  - The scan -> click -> shortener flow cycle repeats (up to MAX_CHAIN_DEPTH times)
-//    until no more tinyurl links are found on the resulting pages.
+//  - After Step 6 ("Open Link" clicked -> target website reached), the bot goes
+//    STRAIGHT to browseDestination() - no more scanning for further tinyurl links.
+//  - browseDestination(): randomly opens other posts on the target website, scrolls
+//    for a configurable time (cfg.browseTimeMin/browseTimeMax minutes). If an ad
+//    opens on clicking a post, it goes back to the pre-ad page and keeps scrolling.
+//    After the browse time elapses, the bot terminates.
 const { humanClick, humanScroll, humanMicroActions, humanHover, humanTextSelection } = require('./humanActions');
 const { sleep, rand } = require('./utils');
 const cfg = require('../config');
 
 // Links we always hunt for and click
 const LINK_TARGET = 'tinyurl.com';
-// Safety cap so we never loop forever
-const MAX_CHAIN_DEPTH = 10;
 
 // -----------------------------------------------------------------
 // Click a link in the SAME tab (no new-tab capture). Waits for the
@@ -166,107 +167,44 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
   }
 
   // ---------------------------------------------------------------
-  // MAIN LOOP (chain clicking):
-  //   1. Scan the current page for a tinyurl link -> click it
-  //   2. Run the shortener flow (Open -> Next/Scroll -> Open ->
-  //      Continue -> Go to Link -> Open Link) on the resulting page
-  //   3. Repeat until no more tinyurl links are found
-  //
-  // Note: the FIRST tinyurl link was already clicked in STEP 0, so
-  // the first iteration here scans the page that link led to.
+  // SHORTENER FLOW (single pass):
+  //   Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
+  // After Step 6 the target website is reached - we do NOT scan for
+  // further tinyurl links. We go straight to browseDestination().
   // ---------------------------------------------------------------
-  let chainDepth = 0;
-  let finalUrl = '';
-
-  while (chainDepth < MAX_CHAIN_DEPTH) {
-    // ---- Scan current page for the next link (prefer tinyurl) ----
-    console.log('  [CHAIN] Scanning page for a link... (' + page.url() + ')');
-    let nextLink = await findLinkByHrefOrText(page, LINK_TARGET);
-    let isTinyurl = !!nextLink;
-
-    if (!nextLink) {
-      // No tinyurl link — look for any other clickable link on the page
-      nextLink = await findAnyLink(page);
-      isTinyurl = false;
-    }
-
-    if (!nextLink) {
-      if (chainDepth === 0) {
-        console.log('  [CHAIN] No link found on the page the first link led to.');
-        console.log('  [CHAIN] Running shortener flow on current page anyway...');
-      } else {
-        console.log('  [CHAIN] No more links found. Chain complete after ' + chainDepth + ' flow(s).');
-        break;
-      }
-    } else {
-      chainDepth++;
-      if (isTinyurl) {
-        // tinyurl links open in a NEW tab
-        console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking (new tab)...');
-        const [nextPage] = await clickAndCaptureNewPage(browser, page, nextLink, cfg.debug);
-
-        if (nextPage) {
-          page = nextPage;
-          await waitForPageReady(page);
-          console.log('  [CHAIN] New tab opened: ' + page.url());
-        } else {
-          const href = await nextLink.evaluate((el) => el.href).catch(() => null);
-          if (href) {
-            await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-            console.log('  [CHAIN] Navigated to: ' + page.url());
-          } else {
-            console.log('  [CHAIN] Could not follow link. Ending chain.');
-            break;
-          }
-        }
-      } else {
-        // Non-tinyurl links open in the SAME tab
-        console.log('  [CHAIN] Found non-tinyurl link #' + chainDepth + '! Clicking (same tab)...');
-        await clickAndNavigateSameTab(page, nextLink, cfg.debug);
-        console.log('  [CHAIN] Same-tab navigation to: ' + page.url());
-      }
-      await sleep(1500);
-    }
-
-    // ---- Run the shortener flow on the resulting page ----
-    console.log('\n  ===== Shortener flow #' + Math.max(chainDepth, 1) + ' on: ' + page.url() + ' =====');
-    const flowResult = await runShortenerFlow(page, cfg, tabIndex);
-    if (!flowResult.success) {
-      console.log('  [CHAIN] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
-    }
-    finalUrl = page.url();
-    console.log('  [CHAIN] Flow ended at: ' + finalUrl);
-
-    // Brief human-like pause before scanning for the next link
-    await humanMicroActions(page, cfg.randMinMax(4000, 9000), { debug: cfg.debug });
+  console.log('\n  ===== Shortener flow on: ' + page.url() + ' =====');
+  const flowResult = await runShortenerFlow(page, cfg, tabIndex);
+  if (!flowResult.success) {
+    console.log('  [FLOW] Shortener flow did not complete cleanly (step ' + flowResult.step + ').');
   }
-
-  finalUrl = page.url();
-  console.log('  [DONE] Final URL after ' + chainDepth + ' chained flow(s): ' + finalUrl);
+  const finalUrl = page.url();
+  console.log('  [FLOW] Flow ended at (target website): ' + finalUrl);
 
   // ---------------------------------------------------------------
-  // DESTINATION REACHED — no more tinyurl links.
-  // Browse the website naturally for 2-5 minutes: randomly open
-  // other posts, keep scrolling. If an ad opens on clicking a post,
-  // go back to the page before the ad and continue scrolling.
-  // Then terminate.
+  // DESTINATION REACHED - target website.
+  // Browse the website naturally for cfg.browseTimeMin-browseTimeMax
+  // minutes: randomly open other posts, keep scrolling. If an ad
+  // opens on clicking a post, go back to the page before the ad and
+  // continue scrolling. Then terminate.
   // ---------------------------------------------------------------
-  console.log('  [BROWSE] No tinyurl links left. Browsing destination for 2-5 minutes...');
+  console.log('  [BROWSE] Target website reached. Browsing for ' + cfg.browseTimeMin + '-' + cfg.browseTimeMax + ' minutes...');
   await browseDestination(page, browser, cfg, tabIndex);
 
-  return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl, chainDepth: chainDepth };
+  return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl };
 }
 
 // -----------------------------------------------------------------
 // Natural browsing after reaching the destination:
 //   - Randomly open other posts on the site (same tab)
-//   - Scroll randomly for a total of 2-5 minutes
+//   - Scroll randomly for a total of cfg.browseTimeMin-browseTimeMax minutes
 //   - If an ad opens when clicking a post, go back to the pre-ad
 //     page and keep scrolling
 //   - Then terminate (return to caller)
 // -----------------------------------------------------------------
 async function browseDestination(page, browser, cfg, tabIndex) {
-  const totalBrowseMs = rand(2 * 60 * 1000, 5 * 60 * 1000); // 2-5 minutes
+  const browseMin = cfg.browseTimeMin || 2;   // minutes (configurable)
+  const browseMax = cfg.browseTimeMax || 5;   // minutes (configurable)
+  const totalBrowseMs = rand(browseMin * 60 * 1000, browseMax * 60 * 1000);
   const browseStart = Date.now();
   let postClicks = 0;
   const MAX_POST_CLICKS = 8;
@@ -301,10 +239,10 @@ async function browseDestination(page, browser, cfg, tabIndex) {
     const preClickUrl = page.url();
     console.log('  [BROWSE] Opening random post #' + postClicks + ' (same tab)...');
 
-    // Detect ad: if a NEW TAB opens, it's likely an ad — close it and go back
+    // Detect ad: if a NEW TAB opens, it's likely an ad - close it and go back
     const [possibleAdPage] = await clickAndCaptureNewPage(browser, page, postLink, cfg.debug);
     if (possibleAdPage) {
-      // Ad opened in a new tab — close it and return to the pre-ad page
+      // Ad opened in a new tab - close it and return to the pre-ad page
       console.log('  [BROWSE] Ad detected (new tab: ' + possibleAdPage.url() + '). Closing ad and going back...');
       await possibleAdPage.close().catch(() => {});
       // Make sure we're still on the pre-ad page
@@ -315,7 +253,7 @@ async function browseDestination(page, browser, cfg, tabIndex) {
       continue;
     }
 
-    // Same-tab navigation happened — check if we landed on an ad
+    // Same-tab navigation happened - check if we landed on an ad
     await sleep(rand(2000, 4000));
     const newUrl = page.url();
     if (isLikelyAdUrl(newUrl, preClickUrl)) {
@@ -515,7 +453,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
   console.log('  [PAUSE] Resting between Step 5 and Step 6...');
   await humanMicroActions(page, cfg.randMinMax(3000, 8000), { debug: cfg.debug });
 
-  // STEP 6: Click Open Link + browse
+  // STEP 6: Click Open Link -> target website reached
   try {
     await sleep(2000);
     const openLinkButton = await findOpenLinkButton(page, cfg.debug);
@@ -524,8 +462,9 @@ async function runShortenerFlow(page, cfg, tabIndex) {
       await humanClick(page, openLinkButton, { debug: cfg.debug });
       console.log('  [STEP 6] Open Link button CLICKED!');
     }
-    const browseDuration = cfg.randMinMax(3000, 15000);
-    await humanMicroActions(page, browseDuration, { debug: cfg.debug });
+    // Brief settle wait, then the caller goes to browseDestination()
+    const settleWait = cfg.randMinMax(cfg.step6WaitBeforeBrowse.min, cfg.step6WaitBeforeBrowse.max);
+    await sleep(settleWait);
   } catch (e) {
     if (cfg.debug) console.log('  step-6 error:', e && (e.message || e));
   }
@@ -533,22 +472,8 @@ async function runShortenerFlow(page, cfg, tabIndex) {
   return { success: true, step: 6 };
 }
 
-// Find any clickable anchor on the page (first visible one with a valid href)
-async function findAnyLink(root) {
-  try {
-    const anchors = await root.$$('a').catch(() => []);
-    for (const a of anchors) {
-      const href = await a.evaluate((el) => el.href || '').catch(() => '');
-      if (!href || href === 'about:blank' || href.startsWith('javascript:')) continue;
-      const box = await a.boundingBox().catch(() => null);
-      if (box && box.width > 5 && box.height > 5) return a;
-    }
-  } catch (e) {}
-  return null;
-}
-
 // Find an anchor whose href OR visible text contains the needle
-// (needed because X wraps links as t.co redirects — href won't contain 'tinyurl.com',
+// (needed because X wraps links as t.co redirects - href won't contain 'tinyurl.com',
 //  only the displayed text does)
 async function findLinkByHrefOrText(root, needle) {
   try {
