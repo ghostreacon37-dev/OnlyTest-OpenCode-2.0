@@ -4,11 +4,11 @@
 // destination website naturally for a random 2-7 minutes:
 //   - scrolls in human-like bursts
 //   - clicks post/article links and KEEPS GOING DEEPER: after reading a page
-//     it does NOT go back to the destination listing. It clicks another link
-//     on the current page and drills down deeper into the site.
-//   - it ONLY goes back when an ad pops up (new tab or suspicious same-tab
-//     navigation). Depth cap / no-links / click cap NEVER go back - the bot
-//     simply keeps scrolling on the current page until time runs out.
+//     it clicks another link on the current page and drills down deeper.
+//   - if a page has NO usable links, it goes back one page and looks for a
+//     fresh unvisited link there, then clicks it and scrolls/reads that page.
+//   - it goes back immediately for ads (new tab or suspicious same-tab nav);
+//     depth/click caps only stop clicking and keep scrolling the current page.
 // Then the module returns and the flow terminates.
 
 const { humanClick, humanScroll, humanMicroActions } = require('./humanActions');
@@ -25,6 +25,8 @@ const AD_PATTERNS = [
 const MAX_DEPTH = 10;
 // Max total link clicks during the whole browse session
 const MAX_POST_CLICKS = 12;
+// Max consecutive no-link fallbacks (go back one page) before staying put
+const MAX_NO_LINK_BACKS = 6;
 
 // -----------------------------------------------------------------
 // Heuristic: does this URL look like an ad / popup?
@@ -156,6 +158,7 @@ async function browseDestination(page, browser, cfg) {
   const browseStart = Date.now();
   let postClicks = 0;
   let depth = 0; // same-tab navigation depth away from the destination listing
+  let noLinkBacks = 0; // consecutive "no links on this page" fallbacks
   const visitedUrls = new Set([page.url()]);
 
   console.log('');
@@ -185,11 +188,30 @@ async function browseDestination(page, browser, cfg) {
     }
 
     // ---- Find a link to go deeper ----
-    const postLink = await findRandomPostLink(page, { excludeUrls: visitedUrls });
+    let postLink = await findRandomPostLink(page, { excludeUrls: visitedUrls });
     if (!postLink) {
-      // No links to follow: NEVER go back, just keep scrolling this page
-      console.log('  [BROWSE] No links to follow on this page. Continuing to scroll...');
-      continue;
+      // No usable links on this page: go back one step and try to find a fresh
+      // unvisited link on the previous page. If we cannot go back, or the previous
+      // page also has no fresh links, keep scrolling where we are.
+      if (noLinkBacks >= MAX_NO_LINK_BACKS) {
+        console.log('  [BROWSE] No links here and back-limit reached. Continuing to scroll on this page...');
+        continue;
+      }
+      noLinkBacks++;
+      const stuckUrl = page.url();
+      console.log('  [BROWSE] No links to follow on this page. Going back to find a fresh link...');
+      await goBackOnePage(page);
+      if (page.url() === stuckUrl) {
+        console.log('  [BROWSE] Could not go back. Continuing to scroll on this page...');
+        continue;
+      }
+      depth = Math.max(0, depth - 1);
+      postLink = await findRandomPostLink(page, { excludeUrls: visitedUrls });
+      if (!postLink) {
+        console.log('  [BROWSE] Previous page has no fresh links either. Scrolling there...');
+        continue;
+      }
+      console.log('  [BROWSE] Found a fresh link after going back: ' + page.url());
     }
 
     const preClickUrl = page.url();
@@ -229,6 +251,7 @@ async function browseDestination(page, browser, cfg) {
     // ---- Landed on a real page deeper into the site: read it, DON'T go back ----
     visitedUrls.add(newUrl);
     depth++;
+    noLinkBacks = 0; // successful move; allow future no-link fallbacks again
     console.log('  [BROWSE] Now deeper at (depth ' + depth + '): ' + newUrl);
     // Read the page for a bit, like a human would
     await humanMicroActions(page, rand(8000, 20000), { debug });
