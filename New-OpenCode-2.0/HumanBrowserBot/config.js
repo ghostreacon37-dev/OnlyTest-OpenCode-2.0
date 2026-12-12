@@ -11,10 +11,11 @@ const step4WaitAfterContinue = { min: 8000, max: 15000 }; // 8-15 sec (was 3-7)
 const step5WaitAfterGoToLink = { min: 5000, max: 20000 }; // 5-20 sec (was 2-12)
 const step6WaitBeforeBrowse = { min: 5000, max: 15000 };  // 5-15 sec (was 1-5)
 
-// Destination browsing time (in minutes) - how long the bot randomly
-// browses the target website after the shortener flow completes
-const browseTimeMin = 2;   // minutes
-const browseTimeMax = 5;   // minutes
+// Destination browsing time (in MINUTES) - how long to randomly browse the
+// target website after the shortener flow completes. Configurable via
+// --browse-min / --browse-max CLI flags.
+const browseTimeMin = 2;  // minutes
+const browseTimeMax = 5;  // minutes
 
 // Humanization settings
 const humanization = {
@@ -51,8 +52,8 @@ module.exports = {
     if (updates.step4WaitAfterContinue) Object.assign(this.step4WaitAfterContinue, updates.step4WaitAfterContinue);
     if (updates.step5WaitAfterGoToLink) Object.assign(this.step5WaitAfterGoToLink, updates.step5WaitAfterGoToLink);
     if (updates.step6WaitBeforeBrowse) Object.assign(this.step6WaitBeforeBrowse, updates.step6WaitBeforeBrowse);
-    if (updates.browseTimeMin) this.browseTimeMin = updates.browseTimeMin;
-    if (updates.browseTimeMax) this.browseTimeMax = updates.browseTimeMax;
+    if (updates.browseTimeMin !== undefined) this.browseTimeMin = updates.browseTimeMin;
+    if (updates.browseTimeMax !== undefined) this.browseTimeMax = updates.browseTimeMax;
     if (updates.humanization) Object.assign(this.humanization, updates.humanization);
     if (updates.debug !== undefined) this.debug = updates.debug;
     return this;
