@@ -15,6 +15,25 @@ const LINK_TARGET = 'tinyurl.com';
 const MAX_CHAIN_DEPTH = 10;
 
 // -----------------------------------------------------------------
+// Click a link in the SAME tab (no new-tab capture). Waits for the
+// same-tab navigation to settle. Used for non-tinyurl links.
+// -----------------------------------------------------------------
+async function clickAndNavigateSameTab(page, handle, debug) {
+  try {
+    await humanClick(page, handle, { debug });
+    // Wait for same-tab navigation to start & settle
+    try {
+      await Promise.race([
+        page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }),
+        sleep(3000),
+      ]);
+    } catch (_) {}
+  } catch (e) {
+    if (debug) console.log('  same-tab click error:', e && e.message);
+  }
+}
+
+// -----------------------------------------------------------------
 // Puppeteer replacement for Playwright's page.waitForLoadState().
 // A fresh tab obtained from 'targetcreated' may still be mid-navigation,
 // so we race waitForNavigation against a short fixed wait instead of
@@ -159,38 +178,53 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
   let finalUrl = '';
 
   while (chainDepth < MAX_CHAIN_DEPTH) {
-    // ---- Scan current page for the next tinyurl link ----
-    console.log('  [CHAIN] Scanning page for a tinyurl link... (' + page.url() + ')');
-    const nextLink = await findLinkByHrefOrText(page, LINK_TARGET);
+    // ---- Scan current page for the next link (prefer tinyurl) ----
+    console.log('  [CHAIN] Scanning page for a link... (' + page.url() + ')');
+    let nextLink = await findLinkByHrefOrText(page, LINK_TARGET);
+    let isTinyurl = !!nextLink;
+
+    if (!nextLink) {
+      // No tinyurl link — look for any other clickable link on the page
+      nextLink = await findAnyLink(page);
+      isTinyurl = false;
+    }
 
     if (!nextLink) {
       if (chainDepth === 0) {
-        console.log('  [CHAIN] No tinyurl link found on the page the first link led to.');
+        console.log('  [CHAIN] No link found on the page the first link led to.');
         console.log('  [CHAIN] Running shortener flow on current page anyway...');
       } else {
-        console.log('  [CHAIN] No more tinyurl links found. Chain complete after ' + chainDepth + ' flow(s).');
+        console.log('  [CHAIN] No more links found. Chain complete after ' + chainDepth + ' flow(s).');
         break;
       }
     } else {
       chainDepth++;
-      console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking...');
-      const [nextPage] = await clickAndCaptureNewPage(browser, page, nextLink, cfg.debug);
+      if (isTinyurl) {
+        // tinyurl links open in a NEW tab
+        console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking (new tab)...');
+        const [nextPage] = await clickAndCaptureNewPage(browser, page, nextLink, cfg.debug);
 
-      if (nextPage) {
-        page = nextPage;
-        await waitForPageReady(page);
-        console.log('  [CHAIN] New tab opened: ' + page.url());
-      } else {
-        const href = await nextLink.evaluate((el) => el.href).catch(() => null);
-        if (href) {
-          await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-          console.log('  [CHAIN] Navigated to: ' + page.url());
+        if (nextPage) {
+          page = nextPage;
+          await waitForPageReady(page);
+          console.log('  [CHAIN] New tab opened: ' + page.url());
         } else {
-          console.log('  [CHAIN] Could not follow link. Ending chain.');
-          break;
+          const href = await nextLink.evaluate((el) => el.href).catch(() => null);
+          if (href) {
+            await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+            console.log('  [CHAIN] Navigated to: ' + page.url());
+          } else {
+            console.log('  [CHAIN] Could not follow link. Ending chain.');
+            break;
+          }
         }
+      } else {
+        // Non-tinyurl links open in the SAME tab
+        console.log('  [CHAIN] Found non-tinyurl link #' + chainDepth + '! Clicking (same tab)...');
+        await clickAndNavigateSameTab(page, nextLink, cfg.debug);
+        console.log('  [CHAIN] Same-tab navigation to: ' + page.url());
       }
-      await sleep(3000);
+      await sleep(1500);
     }
 
     // ---- Run the shortener flow on the resulting page ----
@@ -219,7 +253,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
   // STEP 1: Wait and click Open
   try {
     console.log('  [STEP 1] On shortener page. Waiting before scanning for Open button...');
-    await sleep(5000);
+    await sleep(1500);
     const wait1 = cfg.randMinMax(cfg.step1WaitBeforeOpen.min, cfg.step1WaitBeforeOpen.max);
     if (cfg.debug) console.log('  step-1 wait ~' + Math.round(wait1 / 1000) + 's before Open');
     await humanMicroActions(page, wait1, { debug: cfg.debug });
@@ -242,7 +276,7 @@ async function runShortenerFlow(page, cfg, tabIndex) {
 
     const wait2 = cfg.randMinMax(cfg.step2WaitAfterOpen.min, cfg.step2WaitAfterOpen.max);
     await humanMicroActions(page, wait2, { debug: cfg.debug });
-    await sleep(3000);
+    await sleep(1000);
 
     const nextButton = await findNextButton(page, cfg.debug);
     if (nextButton) {
@@ -346,6 +380,20 @@ async function runShortenerFlow(page, cfg, tabIndex) {
   }
 
   return { success: true, step: 6 };
+}
+
+// Find any clickable anchor on the page (first visible one with a valid href)
+async function findAnyLink(root) {
+  try {
+    const anchors = await root.$$('a').catch(() => []);
+    for (const a of anchors) {
+      const href = await a.evaluate((el) => el.href || '').catch(() => '');
+      if (!href || href === 'about:blank' || href.startsWith('javascript:')) continue;
+      const box = await a.boundingBox().catch(() => null);
+      if (box && box.width > 5 && box.height > 5) return a;
+    }
+  } catch (e) {}
+  return null;
 }
 
 // Find an anchor whose href OR visible text contains the needle
