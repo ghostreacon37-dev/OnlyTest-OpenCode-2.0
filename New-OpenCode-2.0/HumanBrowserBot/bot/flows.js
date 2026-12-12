@@ -1,6 +1,10 @@
 // flows.js - Step orchestration for HumanBrowserBot
 // MODIFIED:
 //  - Step 0: opens the user-provided post URL (x.com or any site) and clicks a tinyurl link
+//  - CHAIN CLICKING: after each tinyurl click, the resulting page is scanned for
+//    ANOTHER tinyurl link. If found it is clicked (new tab). This repeats until no
+//    more tinyurl links are found (up to MAX_CHAIN_DEPTH times).
+//    The shortener flow then runs ONCE on the final page.
 //  - Shortener flow: Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
 //  - RECOVERY: if any button is not found, the page is reloaded and the flow
 //    restarts from the correct group of steps:
@@ -18,6 +22,8 @@ const cfg = require('../config');
 
 // Links we always hunt for and click
 const LINK_TARGET = 'tinyurl.com';
+// Safety cap so we never loop forever while chaining tinyurl links
+const MAX_CHAIN_DEPTH = 10;
 // Max reload/restart attempts per recovery group before giving up
 const MAX_RECOVERY_ATTEMPTS = 3;
 
@@ -176,10 +182,49 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
   }
 
   // ---------------------------------------------------------------
+  // CHAIN CLICKING: keep scanning the current page for another
+  // tinyurl link and clicking it (new tab) until no more tinyurl
+  // links are found. The shortener flow then runs ONCE on the final
+  // page. The FIRST tinyurl was already clicked in STEP 0, so the
+  // first iteration here scans the page that link led to.
+  // ---------------------------------------------------------------
+  let chainDepth = 0;
+
+  while (chainDepth < MAX_CHAIN_DEPTH) {
+    console.log('  [CHAIN] Scanning page for another tinyurl... (' + page.url() + ')');
+    const nextTinyurl = await findLinkByHrefOrText(page, LINK_TARGET);
+
+    if (!nextTinyurl) {
+      console.log('  [CHAIN] No more tinyurl links found. Chain complete after ' + chainDepth + ' extra click(s).');
+      break;
+    }
+
+    chainDepth++;
+    console.log('  [CHAIN] Found tinyurl link #' + chainDepth + '! Clicking (new tab)...');
+    const [nextPage] = await clickAndCaptureNewPage(browser, page, nextTinyurl, cfg.debug);
+
+    if (nextPage) {
+      page = nextPage;
+      await waitForPageReady(page);
+      console.log('  [CHAIN] New tab opened: ' + page.url());
+    } else {
+      const href = await nextTinyurl.evaluate((el) => el.href).catch(() => null);
+      if (href) {
+        await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        console.log('  [CHAIN] Navigated to: ' + page.url());
+      } else {
+        console.log('  [CHAIN] Could not follow link. Ending chain.');
+        break;
+      }
+    }
+    await sleep(1500);
+  }
+
+  // ---------------------------------------------------------------
   // SHORTENER FLOW (single pass, with reload/restart recovery):
   //   Open -> Next/Scroll -> Open -> Continue -> Go to Link -> Open Link
   //
-  // Recovery rule (per request):
+  // Recovery rule:
   //   - Button not found between Open -> Next/Scroll -> Open
   //       => reload page, restart from Step 1 (Open)
   //   - Button not found between Continue -> Go to Link
@@ -207,7 +252,7 @@ async function runTabFlow({ page, cfg: passedCfg, run, tabIndex, browser, postUr
   await browseDestination(page, browser, cfg);
 
   console.log('  [DONE] Final URL: ' + finalUrl);
-  return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl };
+  return { tab: tabIndex, success: true, step: 6, finalUrl: finalUrl, chainDepth: chainDepth };
 }
 
 // -----------------------------------------------------------------
