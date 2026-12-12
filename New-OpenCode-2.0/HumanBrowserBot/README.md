@@ -8,10 +8,10 @@ Modular human-like browser automation bot - custom redirect method replacement f
    npm install
 
 2. Run the bot:
-   node testbot.js https://your-target.com https://your-referrer.com/page --confirm-owned
+   node testbot.js https://your-target.com https://your-referrer.com/page --confirm-owned --headless=false
 
-3. With debug output:
-   node testbot.js https://your-target.com https://your-referrer.com/page --confirm-owned --debug
+4. With debug output:
+   node testbot.js https://your-target.com https://your-referrer.com/page --confirm-owned --headless=false --debug
 
 ## Project Structure
 
